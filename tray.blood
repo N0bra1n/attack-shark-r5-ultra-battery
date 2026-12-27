@@ -58,11 +58,7 @@ pub fn resolve_display(
                     state: prev.state,
                     asleep: show_sleep,
                 }
-                let st = if show_sleep {
-                    "${prev.device_name}: ${prev.percent}% (Idle / Sleeping)"
-                } else {
-                    "${prev.device_name}: ${prev.percent}% (${prev.state.label()})"
-                }
+                let st = "${prev.device_name}: ${prev.percent}% (${prev.state.label()})"
                 let lbl = "${prev.percent}%"
                 TrayDisplay {
                     visual: vis,
@@ -240,7 +236,7 @@ pub fn run_tray(interval_ms: u64) -> u8 needs {
                 asleep_streak = asleep_streak + 1
             }
 
-            let show_sleep = asleep_streak >= 3
+            let show_sleep = asleep_streak >= 15
             let disp = resolve_display(res, last_known, show_sleep)
             last_known = move disp.next_cached
             if was_connected {

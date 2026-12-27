@@ -1,0 +1,200 @@
+namespace r5_battery
+
+@derive(Copy)
+pub enum OutputMode {
+    Text,
+    Json,
+    Waybar,
+}
+
+pub struct Config {
+    mode: OutputMode,
+    watch: bool,
+    tray: bool,
+    show_raw: bool,
+    show_help: bool,
+    interval_ms: u64,
+}
+
+pub fn parse_args(args: [str]) -> Config {
+    let cfg = Config {
+        mode: OutputMode.Text,
+        watch: false,
+        tray: false,
+        show_raw: false,
+        show_help: false,
+        interval_ms: 2000,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+        } else if a == "--json" {
+            cfg.mode = OutputMode.Json
+        } else if a == "--waybar" {
+            cfg.mode = OutputMode.Waybar
+        } else if a == "-w" || a == "--watch" {
+            cfg.watch = true
+        } else if a == "--tray" {
+            cfg.tray = true
+        } else if a == "--raw" {
+            cfg.show_raw = true
+        } else if a == "--interval" && i + 1 < args.len() {
+            i = i + 1
+            let parsed = try { std.num.parse_u64(args[i])? } catch {
+                std.Malformed { .. } => 2000,
+                std.Overflow { .. } => 2000,
+            }
+            cfg.interval_ms = if parsed < 200 { 200 } else { parsed }
+        }
+        i = i + 1
+    }
+    cfg
+}
+
+pub fn battery_bar(percent: u8, width: u64) -> str {
+    let clamped: u64 = if percent > 100 { 100 } else { percent.to_u64() }
+    let filled = (clamped * width + 50) / 100
+    let b = std.bytes.Bytes.with_capacity(width * 3 + 2)
+    b.push_str("[")
+    let i: u64 = 0
+    while i < width {
+        if i < filled {
+            b.push_str("█")
+        } else {
+            b.push_str("░")
+        }
+        i = i + 1
+    }
+    b.push_str("]")
+    try { b.to_str()? } catch { std.Malformed { .. } => "[??????????]" }
+}
+
+pub fn waybar_class(percent: u8, state: hid.ChargeState) -> str {
+    if state.is_charging() {
+        return "charging"
+    }
+    if percent <= 15 {
+        "critical"
+    } else if percent <= 35 {
+        "warning"
+    } else {
+        "normal"
+    }
+}
+
+pub fn format_text(res: hid.ProbeResult, show_raw: bool) -> str {
+    match res {
+        hid.ProbeResult.Connected { info } => {
+            let bar = battery_bar(info.percent, 12)
+            let icon = if info.state.is_charging() { "⚡" } else { "🖱️" }
+            let out = "${icon} ${info.device_name}\n   Battery: ${bar} ${info.percent}% (${info.state.label()})\n   Device:  ${info.device_path}\n"
+            if show_raw {
+                "${out}   Raw:     ${info.raw_hex}\n"
+            } else {
+                out
+            }
+        },
+        hid.ProbeResult.PermissionDenied { device_path } => {
+            "🔒 Attack Shark R5 Ultra found at ${device_path}, but permission was denied.\n   Run ./install-udev.sh (or add a udev rule for 373e:0047) and reconnect the dongle.\n"
+        },
+        hid.ProbeResult.DeviceAsleep { device_path } => {
+            "💤 Attack Shark R5 Ultra dongle found at ${device_path}, but the mouse is asleep or off.\n   Move or click the mouse to wake it up.\n"
+        },
+        hid.ProbeResult.NotFound => {
+            "❌ Attack Shark R5 Ultra (373e:0047) not found in /sys/class/hidraw.\n   Make sure the 2.4GHz receiver is plugged in.\n"
+        },
+    }
+}
+
+pub fn format_json(res: hid.ProbeResult) -> str {
+    match res {
+        hid.ProbeResult.Connected { info } => {
+            let ch = if info.state.is_charging() { "true" } else { "false" }
+            "{\"status\":\"connected\",\"model\":\"${info.device_name}\",\"percent\":${info.percent},\"state\":\"${info.state.json_name()}\",\"charging\":${ch},\"device\":\"${info.device_path}\"}\n"
+        },
+        hid.ProbeResult.PermissionDenied { device_path } => {
+            "{\"status\":\"permission_denied\",\"device\":\"${device_path}\"}\n"
+        },
+        hid.ProbeResult.DeviceAsleep { device_path } => {
+            "{\"status\":\"asleep\",\"device\":\"${device_path}\"}\n"
+        },
+        hid.ProbeResult.NotFound => {
+            "{\"status\":\"not_found\"}\n"
+        },
+    }
+}
+
+pub fn format_waybar(res: hid.ProbeResult) -> str {
+    match res {
+        hid.ProbeResult.Connected { info } => {
+            let icon = if info.state.is_charging() { "⚡" } else { "" }
+            let cls = waybar_class(info.percent, info.state)
+            "{\"text\":\"${icon}${info.percent}%\",\"tooltip\":\"${info.device_name}: ${info.percent}% (${info.state.label()}) via ${info.device_path}\",\"class\":\"${cls}\",\"percentage\":${info.percent}}\n"
+        },
+        hid.ProbeResult.PermissionDenied { device_path } => {
+            "{\"text\":\"🔒\",\"tooltip\":\"Permission denied on ${device_path} (install udev rule for 373e:0047)\",\"class\":\"error\"}\n"
+        },
+        hid.ProbeResult.DeviceAsleep { device_path } => {
+            "{\"text\":\"💤\",\"tooltip\":\"Attack Shark R5 Ultra asleep (${device_path})\",\"class\":\"asleep\"}\n"
+        },
+        hid.ProbeResult.NotFound => {
+            "{\"text\":\"--%\",\"tooltip\":\"Attack Shark R5 Ultra not connected\",\"class\":\"disconnected\"}\n"
+        },
+    }
+}
+
+fn help_text() -> str {
+    "r5-battery — Attack Shark R5 Ultra battery monitor for Linux\n\nUsage:\n  r5-battery [OPTIONS]\n\nOptions:\n  --tray               Run as a system tray icon (AppIndicator / StatusNotifierItem)\n  -w, --watch          Continuously poll and refresh in terminal\n  --interval <ms>      Poll interval in ms for --watch/--tray (default: 2000)\n  --json               Output status as JSON\n  --waybar             Output Waybar-compatible JSON\n  --raw                Show raw 65-byte HID feature report hex\n  -h, --help           Show this help message\n"
+}
+
+fn render_once(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, hid.HidrawFfi } fails { std.sys.IoError } {
+    let res = hid.probe_battery()
+    let exit_code: u8 = match res {
+        hid.ProbeResult.Connected { .. } => 0,
+        hid.ProbeResult.PermissionDenied { .. } => 2,
+        hid.ProbeResult.DeviceAsleep { .. } => 1,
+        hid.ProbeResult.NotFound => 1,
+    }
+    let out = match cfg.mode {
+        OutputMode.Text => format_text(res, cfg.show_raw),
+        OutputMode.Json => format_json(res),
+        OutputMode.Waybar => format_waybar(res),
+    }
+    std.sys.Stdio.write_out(out)?
+    exit_code
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, hid.HidrawFfi, tray.TrayFfi } {
+        let args = std.os.args()
+        let cfg = parse_args(args.view_of())
+
+        if cfg.show_help {
+            std.sys.Stdio.write_out(help_text())?
+            return 0
+        }
+
+        if cfg.tray {
+            return tray.run_tray(cfg.interval_ms)?
+        }
+
+        if !cfg.watch {
+            return render_once(cfg)?
+        }
+
+        loop {
+            if cfg.mode is OutputMode.Text {
+                // Clear screen and move cursor home
+                std.sys.Stdio.write_out("\x1b[2J\x1b[H")?
+            }
+            let _rc = render_once(cfg)?
+            if cfg.mode is OutputMode.Text {
+                std.sys.Stdio.write_out("\nPress Ctrl+C to exit (polling every ${cfg.interval_ms} ms)\n")?
+            }
+            std.time.sleep(std.time.millis(cfg.interval_ms.to_i64()))
+        }
+        0
+    }
+}

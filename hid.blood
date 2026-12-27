@@ -1,0 +1,297 @@
+namespace r5_battery.hid
+
+pub const VENDOR_ID_HEX: str = "0000373E"
+pub const PRODUCT_ID_HEX: str = "00000047"
+pub const MODEL_NAME: str = "Attack Shark R5 Ultra"
+const SYSFS_HIDRAW: str = "/sys/class/hidraw"
+
+extern service HidrawFfi {
+    fn query_feature_report(
+        @ptr dev_path: [u8],
+        @ptr req: [u8],
+        req_len: u32,
+        @ptr mut out: [u8],
+        out_len: u32,
+    ) -> i32 = "r5_query_feature_report";
+}
+
+@derive(Copy, Eq)
+pub enum ChargeState {
+    Discharging,
+    Charging,
+    Full,
+    Unknown,
+}
+
+pub fn ChargeState.label(s: ChargeState) -> str {
+    match s {
+        ChargeState.Discharging => "Discharging",
+        ChargeState.Charging => "Charging",
+        ChargeState.Full => "Full",
+        ChargeState.Unknown => "Unknown",
+    }
+}
+
+pub fn ChargeState.json_name(s: ChargeState) -> str {
+    match s {
+        ChargeState.Discharging => "discharging",
+        ChargeState.Charging => "charging",
+        ChargeState.Full => "full",
+        ChargeState.Unknown => "unknown",
+    }
+}
+
+pub fn ChargeState.is_charging(s: ChargeState) -> bool {
+    match s {
+        ChargeState.Charging => true,
+        ChargeState.Full => true,
+        ChargeState.Discharging => false,
+        ChargeState.Unknown => false,
+    }
+}
+
+pub struct BatteryInfo {
+    percent: u8,
+    state: ChargeState,
+    device_path: str,
+    device_name: str,
+    raw_hex: str,
+}
+
+pub enum ProbeResult {
+    Connected { info: BatteryInfo },
+    PermissionDenied { device_path: str },
+    DeviceAsleep { device_path: str },
+    NotFound,
+}
+
+pub fn decode_charge_state(flag: u8) -> ChargeState {
+    if flag == 0 {
+        ChargeState.Discharging
+    } else if flag == 1 {
+        ChargeState.Charging
+    } else if flag == 2 {
+        ChargeState.Full
+    } else {
+        ChargeState.Unknown
+    }
+}
+
+pub fn is_all_zero(buf: [u8]) -> bool {
+    for b in buf {
+        if b != 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hex_encode(buf: [u8]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(buf.len() * 3)
+    let i: u64 = 0
+    while i < buf.len() {
+        if i > 0 {
+            out.push_byte(32) // ' '
+        }
+        let b = buf[i].to_u64()
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push_byte(hex_chars.byte(hi))
+        out.push_byte(hex_chars.byte(lo))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+/// Parses a 65-byte hidraw feature report response ([0] = report ID 0x00, [1..65] = 64-byte payload).
+/// Returns None if the payload is all zeros (mouse asleep/off) or invalid.
+pub fn parse_battery_response(resp: [u8], device_path: str, device_name: str) -> Option<BatteryInfo> {
+    if resp.len() < 9 {
+        return .None
+    }
+    if is_all_zero(resp) {
+        return .None
+    }
+
+    // In 65-byte hidraw buffer: resp[0] is report ID (0x00),
+    // device payload starts at resp[1].
+    // Lamzu/Aurora 0x83 response: byte 6 = charging state, byte 7 = battery % (0..100).
+    let flag = resp[7]
+    let pct = resp[8]
+
+    if pct == 0 || pct > 100 {
+        return .None
+    }
+
+    let state = decode_charge_state(flag)
+    .Some(BatteryInfo {
+        percent: pct,
+        state: state,
+        device_path: device_path.clone(),
+        device_name: device_name.clone(),
+        raw_hex: hex_encode(resp),
+    })
+}
+
+fn is_vendor_usage_page_ffff(rd: [u8]) -> bool {
+    // HID Report Descriptor: 0x06 0xFF 0xFF (Usage Page 0xFFFF)
+    rd.len() >= 3 && rd[0] == 0x06 && rd[1] == 0xFF && rd[2] == 0xFF
+}
+
+fn extract_hid_name(uevent: str) -> str {
+    for line in uevent.lines() {
+        if line.starts_with("HID_NAME=") {
+            return line[9..line.len()].trim().clone()
+        }
+    }
+    MODEL_NAME
+}
+
+pub struct CandidateDevice {
+    dev_path: str,
+    name: str,
+    is_vendor_iface: bool,
+}
+
+pub fn discover_devices() -> Vec<CandidateDevice> needs { std.sys.Fs } {
+    let preferred: Vec<CandidateDevice> = []
+    let fallbacks: Vec<CandidateDevice> = []
+
+    let entries = try {
+        std.sys.Fs.list(SYSFS_HIDRAW)?
+    } catch {
+        std.sys.IoError { .. } => return preferred
+    }
+
+    for entry in entries {
+        if !entry.name.starts_with("hidraw") {
+            continue
+        }
+        let uevent_path = "${SYSFS_HIDRAW}/${entry.name}/device/uevent"
+        let uevent = try {
+            std.sys.Fs.read_text(uevent_path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+
+        if !uevent.contains(VENDOR_ID_HEX) || !uevent.contains(PRODUCT_ID_HEX) {
+            continue
+        }
+
+        let dev_path = "/dev/${entry.name}"
+        let dev_name = extract_hid_name(uevent)
+        let rd_path = "${SYSFS_HIDRAW}/${entry.name}/device/report_descriptor"
+        let is_vendor = try {
+            let rd = std.sys.Fs.read(rd_path)?
+            is_vendor_usage_page_ffff(rd.view_of())
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+
+        let cand = CandidateDevice {
+            dev_path: dev_path,
+            name: dev_name,
+            is_vendor_iface: is_vendor,
+        }
+        if is_vendor {
+            preferred.push(move cand)
+        } else {
+            fallbacks.push(move cand)
+        }
+    }
+
+    for fb in fallbacks {
+        preferred.push(CandidateDevice {
+            dev_path: fb.dev_path.clone(),
+            name: fb.name.clone(),
+            is_vendor_iface: fb.is_vendor_iface,
+        })
+    }
+    preferred
+}
+
+fn to_cstr_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn build_aurora_request(offset_two: bool) -> Vec<u8> {
+    let req = Vec.filled<u8>(65, 0)
+    req[0] = 0x00 // Report ID 0
+    if offset_two {
+        // Variant A: [0x00, 0x00, 0x02, 0x02, 0x00, 0x83]
+        req[2] = 0x02
+        req[3] = 0x02
+        req[4] = 0x00
+        req[5] = 0x83
+    } else {
+        // Variant B: [0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83]
+        req[3] = 0x02
+        req[4] = 0x02
+        req[5] = 0x00
+        req[6] = 0x83
+    }
+    req
+}
+
+pub fn probe_battery() -> ProbeResult needs { std.sys.Fs, HidrawFfi } {
+    let candidates = discover_devices()
+    if candidates.is_empty() {
+        return ProbeResult.NotFound
+    }
+
+    let denied_path: Option<str> = .None
+    let asleep_path: Option<str> = .None
+
+    for cand in candidates {
+        let path_cstr = to_cstr_bytes(cand.dev_path)
+
+        // Try Variant B first (standard Lamzu/Aurora 00 00 02 02 00 83 payload)
+        let req1 = build_aurora_request(false)
+        let out1 = Vec.filled<u8>(65, 0)
+        let rc1 = HidrawFfi.query_feature_report(path_cstr.view_of(), req1.view_of(), 65, mut out1.items.slice_mut(0, 65), 65)
+
+        if rc1 == -13 || rc1 == -1 {
+            if denied_path.is_none() {
+                denied_path = .Some(cand.dev_path.clone())
+            }
+            continue
+        }
+
+        if rc1 == 0 {
+            if parse_battery_response(out1.view_of(), cand.dev_path, cand.name) is .Some(info) {
+                return ProbeResult.Connected { info: move info }
+            }
+        }
+
+        // Fallback Variant A (offset by 1 byte)
+        let req2 = build_aurora_request(true)
+        let out2 = Vec.filled<u8>(65, 0)
+        let rc2 = HidrawFfi.query_feature_report(path_cstr.view_of(), req2.view_of(), 65, mut out2.items.slice_mut(0, 65), 65)
+
+        if rc2 == 0 {
+            if parse_battery_response(out2.view_of(), cand.dev_path, cand.name) is .Some(info) {
+                return ProbeResult.Connected { info: move info }
+            }
+            if asleep_path.is_none() {
+                asleep_path = .Some(cand.dev_path.clone())
+            }
+        } else if rc1 == 0 && asleep_path.is_none() {
+            asleep_path = .Some(cand.dev_path.clone())
+        }
+    }
+
+    if denied_path is .Some(p) {
+        return ProbeResult.PermissionDenied { device_path: p }
+    }
+    if asleep_path is .Some(p) {
+        return ProbeResult.DeviceAsleep { device_path: p }
+    }
+    // Dongle is present in /sys/class/hidraw, so if feature report timed out / failed
+    // (e.g. -EPIPE / -ETIMEDOUT / -EIO), the mouse is asleep or powered off.
+    ProbeResult.DeviceAsleep { device_path: candidates[0].dev_path.clone() }
+}

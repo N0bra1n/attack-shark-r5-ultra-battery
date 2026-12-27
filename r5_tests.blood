@@ -1,0 +1,110 @@
+namespace r5_battery.tests
+
+test "decode charge state" {
+    assert r5_battery.hid.decode_charge_state(0) == r5_battery.hid.ChargeState.Discharging
+    assert r5_battery.hid.decode_charge_state(1) == r5_battery.hid.ChargeState.Charging
+    assert r5_battery.hid.decode_charge_state(2) == r5_battery.hid.ChargeState.Full
+    assert r5_battery.hid.decode_charge_state(9) == r5_battery.hid.ChargeState.Unknown
+}
+
+test "parse valid discharging response" {
+    let buf = Vec.filled<u8>(65, 0)
+    buf[3] = 0x02
+    buf[4] = 0x02
+    buf[7] = 0 // Discharging
+    buf[8] = 84 // 84%
+    let parsed = r5_battery.hid.parse_battery_response(buf.view_of(), "/dev/hidraw2", "ATTACK SHARK R5 Ultra Mouse 2.4G")
+    assert parsed is .Some(_)
+    if parsed is .Some(info) {
+        assert info.percent == 84
+        assert info.state == r5_battery.hid.ChargeState.Discharging
+        assert info.device_path == "/dev/hidraw2"
+    }
+}
+
+test "parse charging response and reject all-zero or out-of-range" {
+    let zero_buf = Vec.filled<u8>(65, 0)
+    assert r5_battery.hid.parse_battery_response(zero_buf.view_of(), "/dev/hidraw2", "R5").is_none()
+
+    let bad_pct = Vec.filled<u8>(65, 0)
+    bad_pct[7] = 1
+    bad_pct[8] = 105
+    assert r5_battery.hid.parse_battery_response(bad_pct.view_of(), "/dev/hidraw2", "R5").is_none()
+
+    let chg = Vec.filled<u8>(65, 0)
+    chg[7] = 1
+    chg[8] = 42
+    let parsed = r5_battery.hid.parse_battery_response(chg.view_of(), "/dev/hidraw2", "R5")
+    if parsed is .Some(info) {
+        assert info.percent == 42
+        assert info.state == r5_battery.hid.ChargeState.Charging
+    } else {
+        assert false
+    }
+}
+
+test "format json and waybar" {
+    let info = r5_battery.hid.BatteryInfo {
+        percent: 75,
+        state: r5_battery.hid.ChargeState.Discharging,
+        device_path: "/dev/hidraw2",
+        device_name: "Attack Shark R5 Ultra",
+        raw_hex: "00",
+    }
+    let res = r5_battery.hid.ProbeResult.Connected { info: move info }
+    let j = r5_battery.format_json(res)
+    assert j.contains("\"percent\":75")
+    assert j.contains("\"state\":\"discharging\"")
+
+    let wb = r5_battery.format_waybar(res)
+    assert wb.contains("\"text\":\"75%\"")
+    assert wb.contains("\"class\":\"normal\"")
+}
+
+test "parse cli args" {
+    let args: Vec<str> = ["--json", "--watch", "--tray", "--interval", "100"]
+    let cfg = r5_battery.parse_args(args.view_of())
+    assert cfg.watch
+    assert cfg.tray
+    assert cfg.interval_ms == 200 // clamped to min 200ms
+    assert cfg.mode is r5_battery.OutputMode.Json
+}
+
+test "tray icon and sleep cache resolution" {
+    let info = r5_battery.hid.BatteryInfo {
+        percent: 85,
+        state: r5_battery.hid.ChargeState.Discharging,
+        device_path: "/dev/hidraw2",
+        device_name: "Attack Shark R5 Ultra",
+        raw_hex: "00",
+    }
+    let res = r5_battery.hid.ProbeResult.Connected { info: move info }
+    let d1 = r5_battery.tray.resolve_display(res, .None)
+    assert d1.label == "85%"
+    assert d1.status_text == "Attack Shark R5 Ultra: 85% (Discharging)"
+    assert d1.next_cached is .Some(_)
+
+    // Simulate mouse entering 15s sleep: should keep last known 85% instead of showing broken
+    let d2 = r5_battery.tray.resolve_display(r5_battery.hid.ProbeResult.DeviceAsleep { device_path: "/dev/hidraw2" }, d1.next_cached)
+    assert d2.label == "85%"
+    assert d2.status_text.contains("Idle / Sleeping")
+    assert r5_battery.icon.icon_name_for(d2.visual) == "r5-v4-6-sleep"
+}
+
+test "material svg icon generation and buckets" {
+    assert r5_battery.icon.battery_level_bucket(100) == 7
+    assert r5_battery.icon.battery_level_bucket(82) == 6
+    assert r5_battery.icon.battery_level_bucket(50) == 4
+    assert r5_battery.icon.battery_level_bucket(5) == 0
+
+    let vis = r5_battery.icon.BatteryVisual.Active {
+        percent: 72,
+        state: r5_battery.hid.ChargeState.Charging,
+        asleep: false,
+    }
+    assert r5_battery.icon.icon_name_for(vis) == "r5-v4-5-chg"
+    let svg = r5_battery.icon.render_svg(vis)
+    assert svg.contains("<svg")
+    assert !svg.contains("72%")
+    assert svg.contains("mask=\"url(#m)\"")
+}

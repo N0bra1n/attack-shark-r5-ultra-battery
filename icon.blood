@@ -1,0 +1,109 @@
+namespace r5_battery.icon
+
+pub enum BatteryVisual {
+    Active {
+        percent: u8,
+        state: r5_battery.hid.ChargeState,
+        asleep: bool,
+    },
+    AsleepUnknown,
+    PermissionDenied,
+    Disconnected,
+}
+
+/// Returns 0..=7 discrete fill level for the horizontal battery.
+pub fn battery_level_bucket(percent: u8) -> u8 {
+    if percent >= 95 {
+        7
+    } else if percent >= 80 {
+        6
+    } else if percent >= 65 {
+        5
+    } else if percent >= 50 {
+        4
+    } else if percent >= 35 {
+        3
+    } else if percent >= 20 {
+        2
+    } else if percent >= 10 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn icon_name_for(v: BatteryVisual) -> str {
+    match v {
+        BatteryVisual.Active { percent, state, asleep } => {
+            let bucket = battery_level_bucket(percent)
+            let st = if asleep {
+                "sleep"
+            } else if state == r5_battery.hid.ChargeState.Full {
+                "full"
+            } else if state.is_charging() {
+                "chg"
+            } else {
+                "bat"
+            }
+            "r5-v4-${bucket}-${st}"
+        },
+        BatteryVisual.AsleepUnknown => "r5-v4-sleep-unknown",
+        BatteryVisual.PermissionDenied => "r5-v4-locked",
+        BatteryVisual.Disconnected => "r5-v4-off",
+    }
+}
+
+fn render_badge_battery_svg(percent: u8, state: r5_battery.hid.ChargeState, asleep: bool) -> str {
+    let bucket = battery_level_bucket(percent)
+
+    // Horizontal battery tucked into the bottom-right cutout of the mouse:
+    // Body: x=28..56 (w=28), y=35..56 (h=21), rx=5, stroke=3.2
+    // Right terminal nub: x=57.5..61.5 (w=4), y=41.5..49.5 (h=8), rx=1.8
+    // Inner fill: x=32..52 (max w=20), y=39..52 (h=13), rx=2.2
+    let fill_w: u64 = if bucket == 0 {
+        0
+    } else {
+        (bucket.to_u64() * 20) / 7
+    }
+
+    let fill_rect = if fill_w > 0 {
+        "<rect x=\"32\" y=\"39\" width=\"${fill_w}\" height=\"13\" rx=\"2.2\" fill=\"#ffffff\"/>"
+    } else {
+        ""
+    }
+
+    let overlay = if state.is_charging() && !asleep {
+        "<path d=\"M44 37l-6 8.5h4.2l-1.5 6.5 6.3-8.5h-4.2z\" fill=\"#000000\" stroke=\"#ffffff\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>"
+    } else if bucket == 0 && !asleep {
+        "<rect x=\"40.5\" y=\"39\" width=\"3\" height=\"7.5\" rx=\"1.2\" fill=\"#ffffff\"/><circle cx=\"42\" cy=\"49.5\" r=\"1.6\" fill=\"#ffffff\"/>"
+    } else if asleep {
+        "<text x=\"42\" y=\"49.5\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"900\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"2.2\" paint-order=\"stroke\">zZ</text>"
+    } else {
+        ""
+    }
+
+    "<rect x=\"28\" y=\"35\" width=\"28\" height=\"21\" rx=\"5\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"3.2\"/><rect x=\"57.5\" y=\"41.5\" width=\"4\" height=\"8\" rx=\"1.8\" fill=\"#ffffff\"/>${fill_rect}${overlay}"
+}
+
+pub fn render_svg(v: BatteryVisual) -> str {
+    // Solid pure-white mouse silhouette on the left (x=5..39, y=4..56)
+    // with scroll-wheel pill cutout (x=19.5..24.5, y=11..26) and
+    // smooth rounded corner cutout (x=24..64, y=31..64, rx=7) for the tucked battery.
+    let mouse_mask = "<defs><mask id=\"m\"><rect width=\"64\" height=\"64\" fill=\"white\"/><rect x=\"19.5\" y=\"11\" width=\"5\" height=\"15\" rx=\"2.5\" fill=\"black\"/><rect x=\"24\" y=\"31\" width=\"40\" height=\"33\" rx=\"7\" fill=\"black\"/></mask></defs>"
+    let mouse_body = "<rect x=\"5\" y=\"4\" width=\"34\" height=\"52\" rx=\"17\" fill=\"#ffffff\" mask=\"url(#m)\"/>"
+
+    let badge_svg = match v {
+        BatteryVisual.Active { percent, state, asleep } => render_badge_battery_svg(percent, state, asleep),
+        BatteryVisual.AsleepUnknown => {
+            "<rect x=\"28\" y=\"35\" width=\"28\" height=\"21\" rx=\"5\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"3.2\"/><rect x=\"57.5\" y=\"41.5\" width=\"4\" height=\"8\" rx=\"1.8\" fill=\"#ffffff\"/><text x=\"42\" y=\"49.5\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"900\" fill=\"#ffffff\">zZ</text>"
+        },
+        BatteryVisual.PermissionDenied => {
+            "<path d=\"M42 35a4.5 4.5 0 0 0-4.5 4.5V42H36a1.8 1.8 0 0 0-1.8 1.8v10.4A1.8 1.8 0 0 0 36 56h12a1.8 1.8 0 0 0 1.8-1.8V43.8A1.8 1.8 0 0 0 48 42h-1.5v-2.5A4.5 4.5 0 0 0 42 35zm-2.2 4.5a2.2 2.2 0 1 1 4.4 0V42h-4.4v-2.5z\" fill=\"#ffffff\"/>"
+        },
+        BatteryVisual.Disconnected => {
+            "<path d=\"M34 38l16 14M50 38L34 52\" stroke=\"#ffffff\" stroke-width=\"3.5\" stroke-linecap=\"round\"/>"
+        },
+    }
+
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\">${mouse_mask}${mouse_body}${badge_svg}</svg>"
+}

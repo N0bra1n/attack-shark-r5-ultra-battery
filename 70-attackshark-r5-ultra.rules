@@ -1,0 +1,3 @@
+# Attack Shark R5 Ultra (2.4GHz Wireless Receiver & Mouse)
+# Allows non-root users in active desktop sessions (uaccess) and input group to read/write hidraw.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="373e", ATTRS{idProduct}=="0047", MODE="0660", GROUP="input", TAG+="uaccess"

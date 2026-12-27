@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Attack Shark R5 Ultra Battery
+Comment=System tray battery monitor for Attack Shark R5 Ultra
+Exec=r5-battery --tray
+Icon=input-mouse
+Terminal=false
+Categories=Utility;HardwareSettings;
+StartupNotify=false

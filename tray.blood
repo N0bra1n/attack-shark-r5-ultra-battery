@@ -1,0 +1,240 @@
+namespace r5_battery.tray
+
+const ICON_DIR: str = "/tmp/r5-battery-icons"
+
+extern service TrayFfi {
+    fn acquire_lock() -> i32 = "r5_tray_acquire_lock";
+    fn init(@ptr icon_theme_dir: [u8]) -> i32 = "r5_tray_init";
+    fn render_svg_to_png(@ptr svg_data: [u8], svg_len: u32, @ptr png_path: [u8]) -> i32 = "r5_tray_render_svg_to_png";
+    fn pump() -> i32 = "r5_tray_pump";
+    fn take_refresh() -> i32 = "r5_tray_take_refresh";
+    fn update(@ptr icon_name: [u8], @ptr label: [u8], @ptr status_text: [u8]) = "r5_tray_update";
+    fn shutdown() = "r5_tray_shutdown";
+}
+
+fn to_cstr_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub struct TrayDisplay {
+    visual: r5_battery.icon.BatteryVisual,
+    label: str,
+    status_text: str,
+    next_cached: Option<r5_battery.hid.BatteryInfo>,
+}
+
+pub fn resolve_display(
+    res: r5_battery.hid.ProbeResult,
+    last_known: Option<r5_battery.hid.BatteryInfo>,
+) -> TrayDisplay {
+    match res {
+        r5_battery.hid.ProbeResult.Connected { info } => {
+            let lbl = if info.state.is_charging() {
+                "⚡${info.percent}%"
+            } else {
+                "${info.percent}%"
+            }
+            let st = "${info.device_name}: ${info.percent}% (${info.state.label()})"
+            let vis = r5_battery.icon.BatteryVisual.Active {
+                percent: info.percent,
+                state: info.state,
+                asleep: false,
+            }
+            TrayDisplay {
+                visual: vis,
+                label: lbl,
+                status_text: st,
+                next_cached: .Some(info.clone()),
+            }
+        },
+        r5_battery.hid.ProbeResult.DeviceAsleep { device_path } => {
+            if last_known is .Some(prev) {
+                let vis = r5_battery.icon.BatteryVisual.Active {
+                    percent: prev.percent,
+                    state: prev.state,
+                    asleep: true,
+                }
+                let st = "${prev.device_name}: ${prev.percent}% (Idle / Sleeping)"
+                let lbl = "${prev.percent}%"
+                TrayDisplay {
+                    visual: vis,
+                    label: lbl,
+                    status_text: st,
+                    next_cached: .Some(prev.clone()),
+                }
+            } else {
+                TrayDisplay {
+                    visual: r5_battery.icon.BatteryVisual.AsleepUnknown,
+                    label: "💤",
+                    status_text: "Attack Shark R5 Ultra asleep (${device_path})",
+                    next_cached: .None,
+                }
+            }
+        },
+        r5_battery.hid.ProbeResult.PermissionDenied { device_path } => {
+            TrayDisplay {
+                visual: r5_battery.icon.BatteryVisual.PermissionDenied,
+                label: "🔒",
+                status_text: "Permission denied on ${device_path} (run install-udev.sh)",
+                next_cached: last_known.clone(),
+            }
+        },
+        r5_battery.hid.ProbeResult.NotFound => {
+            TrayDisplay {
+                visual: r5_battery.icon.BatteryVisual.Disconnected,
+                label: "--%",
+                status_text: "Attack Shark R5 Ultra not connected",
+                next_cached: last_known.clone(),
+            }
+        },
+    }
+}
+
+fn cache_file_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some("${xdg}/r5-battery/last_charge")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some("${home}/.cache/r5-battery/last_charge")
+        }
+    }
+    .None
+}
+
+fn load_cached_battery() -> Option<r5_battery.hid.BatteryInfo> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cache_file_path() else { return .None }
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let parts = txt.trim().split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let pct_u64 = try { std.num.parse_u64(parts[0])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if pct_u64 > 100 {
+        return .None
+    }
+    let flag_u64 = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    .Some(r5_battery.hid.BatteryInfo {
+        percent: pct_u64.to_u8(),
+        state: r5_battery.hid.decode_charge_state(flag_u64.to_u8()),
+        device_path: "",
+        device_name: r5_battery.hid.MODEL_NAME,
+        raw_hex: "",
+    })
+}
+
+fn save_cached_battery(info: r5_battery.hid.BatteryInfo) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cache_file_path() else { return }
+    let dir = try { std.path.parent(path)? } catch { std.NotFound => return }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+    let flag: u8 = match info.state {
+        r5_battery.hid.ChargeState.Discharging => 0,
+        r5_battery.hid.ChargeState.Charging => 1,
+        r5_battery.hid.ChargeState.Full => 2,
+        r5_battery.hid.ChargeState.Unknown => 3,
+    }
+    let content = "${info.percent} ${flag}\n"
+    try { std.sys.write_text(path, content)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn ensure_icon_written(vis: r5_battery.icon.BatteryVisual) -> str needs { std.sys.Fs, TrayFfi } {
+    try { std.sys.Fs.make_dir_all(ICON_DIR)? } catch { std.sys.IoError { .. } => () }
+    let name = r5_battery.icon.icon_name_for(vis)
+    let png_path = "${ICON_DIR}/${name}.png"
+
+    let png_exists = try { std.sys.Fs.exists(png_path)? } catch { std.sys.IoError { .. } => false }
+    if png_exists {
+        return name
+    }
+
+    let svg = r5_battery.icon.render_svg(vis)
+    let svg_bytes = std.bytes.of_str(svg)
+    let png_cstr = to_cstr_bytes(png_path)
+    let rc = TrayFfi.render_svg_to_png(svg_bytes.view_of(), svg_bytes.len().to_u32(), png_cstr.view_of())
+    if rc == 0 {
+        return name
+    }
+
+    // Fallback to SVG if Cairo/librsvg wasn't available
+    let svg_path = "${ICON_DIR}/${name}.svg"
+    let svg_exists = try { std.sys.Fs.exists(svg_path)? } catch { std.sys.IoError { .. } => false }
+    if !svg_exists {
+        try { std.sys.write_text(svg_path, svg)? } catch { std.sys.IoError { .. } => () }
+    }
+    name
+}
+
+pub fn run_tray(interval_ms: u64) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    r5_battery.hid.HidrawFfi,
+    TrayFfi,
+} fails { std.sys.IoError } {
+    let lock_rc = TrayFfi.acquire_lock()
+    if lock_rc == 1 {
+        std.sys.Stdio.eprintln("r5-battery --tray: already running")
+        return 0
+    }
+
+    try { std.sys.Fs.make_dir_all(ICON_DIR)? } catch { std.sys.IoError { .. } => () }
+    let icon_dir_cstr = to_cstr_bytes(ICON_DIR)
+    let rc = TrayFfi.init(icon_dir_cstr.view_of())
+    if rc != 0 {
+        let reason = if rc == -1 {
+            "GTK could not initialize (check DISPLAY or WAYLAND_DISPLAY)"
+        } else if rc == -2 {
+            "libgtk-3.so.0 / libgobject-2.0.so.0 not found (install gtk3)"
+        } else if rc == -3 {
+            "libayatana-appindicator3.so.1 not found (install libayatana-appindicator)"
+        } else {
+            "Failed to initialize StatusNotifierItem tray"
+        }
+        std.sys.Stdio.eprintln("r5-battery --tray error: ${reason}")
+        return 1
+    }
+
+    defer TrayFfi.shutdown()
+
+    let last_known = load_cached_battery()
+    let elapsed_ms: u64 = interval_ms
+
+    while TrayFfi.pump() != 0 {
+        if TrayFfi.take_refresh() != 0 || elapsed_ms >= interval_ms {
+            let res = r5_battery.hid.probe_battery()
+            let was_connected = res is r5_battery.hid.ProbeResult.Connected { .. }
+            let disp = resolve_display(res, last_known)
+            last_known = move disp.next_cached
+            if was_connected {
+                if last_known is .Some(info) {
+                    save_cached_battery(info)
+                }
+            }
+
+            let icon_name = ensure_icon_written(disp.visual)
+            let icon_cstr = to_cstr_bytes(icon_name)
+            let label_cstr = to_cstr_bytes(disp.label)
+            let status_cstr = to_cstr_bytes(disp.status_text)
+            TrayFfi.update(icon_cstr.view_of(), label_cstr.view_of(), status_cstr.view_of())
+            elapsed_ms = 0
+        }
+        std.time.sleep(std.time.millis(50))
+        elapsed_ms = elapsed_ms + 50
+    }
+    0
+}

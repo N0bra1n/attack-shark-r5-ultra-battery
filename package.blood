@@ -1,0 +1,23 @@
+Package {
+    name: "r5_battery"
+    version: "0.1.0"
+    entry: "r5_battery.main"
+    ffi: Ffi {
+        symbols: [
+            "r5_query_feature_report",
+            "r5_tray_acquire_lock",
+            "r5_tray_init",
+            "r5_tray_render_svg_to_png",
+            "r5_tray_pump",
+            "r5_tray_take_refresh",
+            "r5_tray_update",
+            "r5_tray_shutdown",
+        ]
+        linux: Link {
+            c_sources: [
+                "c_src/hidraw_helper.c",
+                "c_src/tray_helper.c",
+            ]
+        }
+    }
+}

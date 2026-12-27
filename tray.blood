@@ -29,6 +29,7 @@ pub struct TrayDisplay {
 pub fn resolve_display(
     res: r5_battery.hid.ProbeResult,
     last_known: Option<r5_battery.hid.BatteryInfo>,
+    show_sleep: bool,
 ) -> TrayDisplay {
     match res {
         r5_battery.hid.ProbeResult.Connected { info } => {
@@ -55,9 +56,13 @@ pub fn resolve_display(
                 let vis = r5_battery.icon.BatteryVisual.Active {
                     percent: prev.percent,
                     state: prev.state,
-                    asleep: true,
+                    asleep: show_sleep,
                 }
-                let st = "${prev.device_name}: ${prev.percent}% (Idle / Sleeping)"
+                let st = if show_sleep {
+                    "${prev.device_name}: ${prev.percent}% (Idle / Sleeping)"
+                } else {
+                    "${prev.device_name}: ${prev.percent}% (${prev.state.label()})"
+                }
                 let lbl = "${prev.percent}%"
                 TrayDisplay {
                     visual: vis,
@@ -213,12 +218,30 @@ pub fn run_tray(interval_ms: u64) -> u8 needs {
 
     let last_known = load_cached_battery()
     let elapsed_ms: u64 = interval_ms
+    let asleep_streak: u64 = 0
+    let prev_icon = ""
+    let prev_label = ""
+    let prev_status = ""
 
     while TrayFfi.pump() != 0 {
-        if TrayFfi.take_refresh() != 0 || elapsed_ms >= interval_ms {
+        let effective_interval = if asleep_streak > 0 && interval_ms > 1000 {
+            1000
+        } else {
+            interval_ms
+        }
+        if TrayFfi.take_refresh() != 0 || elapsed_ms >= effective_interval {
             let res = r5_battery.hid.probe_battery()
             let was_connected = res is r5_battery.hid.ProbeResult.Connected { .. }
-            let disp = resolve_display(res, last_known)
+            let is_asleep = res is r5_battery.hid.ProbeResult.DeviceAsleep { .. }
+
+            if was_connected {
+                asleep_streak = 0
+            } else if is_asleep {
+                asleep_streak = asleep_streak + 1
+            }
+
+            let show_sleep = asleep_streak >= 3
+            let disp = resolve_display(res, last_known, show_sleep)
             last_known = move disp.next_cached
             if was_connected {
                 if last_known is .Some(info) {
@@ -227,10 +250,15 @@ pub fn run_tray(interval_ms: u64) -> u8 needs {
             }
 
             let icon_name = ensure_icon_written(disp.visual)
-            let icon_cstr = to_cstr_bytes(icon_name)
-            let label_cstr = to_cstr_bytes(disp.label)
-            let status_cstr = to_cstr_bytes(disp.status_text)
-            TrayFfi.update(icon_cstr.view_of(), label_cstr.view_of(), status_cstr.view_of())
+            if icon_name != prev_icon || disp.label != prev_label || disp.status_text != prev_status {
+                let icon_cstr = to_cstr_bytes(icon_name)
+                let label_cstr = to_cstr_bytes(disp.label)
+                let status_cstr = to_cstr_bytes(disp.status_text)
+                TrayFfi.update(icon_cstr.view_of(), label_cstr.view_of(), status_cstr.view_of())
+                prev_icon = icon_name
+                prev_label = disp.label
+                prev_status = disp.status_text
+            }
             elapsed_ms = 0
         }
         std.time.sleep(std.time.millis(50))

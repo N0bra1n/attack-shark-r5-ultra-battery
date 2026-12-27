@@ -79,13 +79,18 @@ test "tray icon and sleep cache resolution" {
         raw_hex: "00",
     }
     let res = r5_battery.hid.ProbeResult.Connected { info: move info }
-    let d1 = r5_battery.tray.resolve_display(res, .None)
+    let d1 = r5_battery.tray.resolve_display(res, .None, false)
     assert d1.label == "85%"
     assert d1.status_text == "Attack Shark R5 Ultra: 85% (Discharging)"
     assert d1.next_cached is .Some(_)
 
-    // Simulate mouse entering 15s sleep: should keep last known 85% instead of showing broken
-    let d2 = r5_battery.tray.resolve_display(r5_battery.hid.ProbeResult.DeviceAsleep { device_path: "/dev/hidraw2" }, d1.next_cached)
+    // Brief sleep/boot glitch (show_sleep = false): keep active label instead of Idle / Sleeping
+    let d_brief = r5_battery.tray.resolve_display(r5_battery.hid.ProbeResult.DeviceAsleep { device_path: "/dev/hidraw2" }, d1.next_cached, false)
+    assert d_brief.status_text == "Attack Shark R5 Ultra: 85% (Discharging)"
+    assert r5_battery.icon.icon_name_for(d_brief.visual) == "r5-v4-6-bat"
+
+    // Confirmed sleep (show_sleep = true): show Idle / Sleeping while keeping 85%
+    let d2 = r5_battery.tray.resolve_display(r5_battery.hid.ProbeResult.DeviceAsleep { device_path: "/dev/hidraw2" }, d1.next_cached, true)
     assert d2.label == "85%"
     assert d2.status_text.contains("Idle / Sleeping")
     assert r5_battery.icon.icon_name_for(d2.visual) == "r5-v4-6-sleep"
